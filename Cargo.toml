@@ -58,3 +58,9 @@ features = ["logs", "trace"]
 [dev-dependencies.serde]
 version = "1"
 features = ["derive"]
+
+# TODO: Remove once `emit` 2.24 is published, and require it in `dependencies.emit` instead
+[patch.crates-io]
+emit = { path = "../emit" }
+emit_core = { path = "../emit/core" }
+emit_macros = { path = "../emit/macros" }
