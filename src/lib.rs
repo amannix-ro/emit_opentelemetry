@@ -426,13 +426,11 @@ The [`emit::Ctxt::Frame`] used by [`OpenTelemetryCtxt`].
 */
 struct OpenTelemetryFrame<F> {
     // The OpenTelemetry context to make current while the frame is entered
-    cx: Context,
-    // Whether this frame started the span in `cx`
+    otel_ctxt: Context,
+    // Whether this frame started the span in `otel_ctxt`
     // If it did, the frame makes sure that span is ended when it's closed
     owns_span: bool,
-    // The position of this frame's `ContextGuard` in `ATTACHED` while it's entered
-    attached: Option<usize>,
-    // The frame from the wrapped `Ctxt`
+    attached: Option<Attached>,
     inner: F,
 }
 
@@ -440,7 +438,7 @@ struct OpenTelemetryFrame<F> {
 The [`emit::Ctxt::Current`] used by [`OpenTelemetryCtxt`].
 */
 struct OpenTelemetryProps<P: ?Sized> {
-    ctxt: emit::span::SpanCtxt,
+    emit_ctxt: emit::span::SpanCtxt,
     // Props from the wrapped `Ctxt`
     inner: *const P,
 }
@@ -460,7 +458,7 @@ impl<P: emit::Props + ?Sized> emit::Props for OpenTelemetryProps<P> {
         &'kv self,
         mut for_each: F,
     ) -> ControlFlow<()> {
-        self.ctxt.for_each(&mut for_each)?;
+        self.emit_ctxt.for_each(&mut for_each)?;
 
         // SAFETY: This type is only exposed for arbitrarily short (`for<'a>`) lifetimes
         // so inner it's guaranteed to be valid for `'kv`, which must be shorter than its
@@ -478,43 +476,31 @@ where
     type Frame = OpenTelemetryFrame<C::Frame>;
 
     fn open_root<P: emit::Props>(&self, props: P) -> Self::Frame {
-        let (cx, owns_span) = self.open(emit::Empty, &props);
-        let inner = self.inner.open_root(exclude_span_props(props));
-
-        OpenTelemetryFrame::new(cx, owns_span, inner)
+        self.new_frame(emit::Empty, &props, |inner| {
+            inner.open_root(exclude_span_props(&props))
+        })
     }
 
     fn open_push<P: emit::Props>(&self, props: P) -> Self::Frame {
-        let (cx, owns_span) = self.open(emit::Empty, &props);
-        let inner = self.inner.open_push(exclude_span_props(props));
-
-        OpenTelemetryFrame::new(cx, owns_span, inner)
+        self.new_frame(emit::Empty, &props, |inner| {
+            inner.open_push(exclude_span_props(&props))
+        })
     }
 
     fn open_root_for<E: ToEvent, P: emit::Props>(&self, evt: E, props: P) -> Self::Frame {
-        let (cx, owns_span) = self.open(evt.to_event().props(), &props);
-        let inner = self.inner.open_root_for(evt, exclude_span_props(props));
-
-        OpenTelemetryFrame::new(cx, owns_span, inner)
+        self.new_frame(evt.to_event().props(), &props, |inner| {
+            inner.open_root_for(evt.to_event(), exclude_span_props(&props))
+        })
     }
 
     fn open_push_for<E: ToEvent, P: emit::Props>(&self, evt: E, props: P) -> Self::Frame {
-        let (cx, owns_span) = self.open(evt.to_event().props(), &props);
-        let inner = self.inner.open_push_for(evt, exclude_span_props(props));
-
-        OpenTelemetryFrame::new(cx, owns_span, inner)
-    }
-
-    #[allow(deprecated)]
-    fn open_disabled<P: emit::Props>(&self, props: P) -> Self::Frame {
-        let (cx, owns_span) = self.open((KEY_CTXT_DISCARD, true), &props);
-        let inner = self.inner.open_disabled(exclude_span_props(props));
-
-        OpenTelemetryFrame::new(cx, owns_span, inner)
+        self.new_frame(evt.to_event().props(), &props, |inner| {
+            inner.open_push_for(evt.to_event(), exclude_span_props(&props))
+        })
     }
 
     fn enter(&self, frame: &mut Self::Frame) {
-        frame.attached = Some(attach(frame.cx.clone()));
+        frame.attached = Some(Attached::attach(frame.otel_ctxt.clone()));
         self.inner.enter(&mut frame.inner);
     }
 
@@ -524,11 +510,22 @@ where
         // and `exit` then these values won't match what's on the frame
         // We need to observe that to keep `emit`'s diagnostics aligned
         // with other OpenTelemetry consumers in the same application
-        let ctxt = Context::map_current(span_ctxt);
+        let emit_ctxt = Context::map_current(|otel_ctxt| {
+            let span = otel_ctxt.span();
+            let span_context = span.span_context();
+
+            emit::span::SpanCtxt::new(
+                emit::TraceId::from_bytes(span_context.trace_id().to_bytes()),
+                // The OpenTelemetry SDK doesn't expose span parents, so they're only
+                // available for span contexts we made current ourselves
+                SpanState::current(otel_ctxt).and_then(|state| state.span_parent),
+                emit::SpanId::from_bytes(span_context.span_id().to_bytes()),
+            )
+        });
 
         self.inner.with_current(|props| {
             let props = OpenTelemetryProps {
-                ctxt,
+                emit_ctxt,
                 inner: props as *const C::Current,
             };
 
@@ -540,7 +537,7 @@ where
         self.inner.exit(&mut frame.inner);
 
         if let Some(attached) = frame.attached.take() {
-            detach(attached);
+            attached.detach();
         }
     }
 
@@ -550,21 +547,28 @@ where
         // If this frame started a span that hasn't been completed through an event, then end it now
         // The frame only ever looks at its own snapshot of the context, so can't end any other span
         if frame.owns_span {
-            if let Some(state) = SpanState::current(&frame.cx) {
+            if let Some(state) = SpanState::current(&frame.otel_ctxt) {
                 if state.try_end() {
                     self.metrics.span_unexpected_close.increment();
 
-                    frame.cx.span().end();
+                    frame.otel_ctxt.span().end();
                 }
             }
         }
+    }
+
+    #[allow(deprecated)]
+    fn open_disabled<P: emit::Props>(&self, props: P) -> Self::Frame {
+        self.new_frame((KEY_CTXT_DISCARD, true), &props, |inner| {
+            inner.open_disabled(exclude_span_props(&props))
+        })
     }
 }
 
 impl<F> OpenTelemetryFrame<F> {
     fn new(cx: Context, owns_span: bool, inner: F) -> Self {
         OpenTelemetryFrame {
-            cx,
+            otel_ctxt: cx,
             owns_span,
             attached: None,
             inner,
@@ -572,7 +576,7 @@ impl<F> OpenTelemetryFrame<F> {
     }
 }
 
-impl<C, T: Tracer> OpenTelemetryCtxt<C, T>
+impl<C: emit::Ctxt, T: Tracer> OpenTelemetryCtxt<C, T>
 where
     T::Span: Send + Sync + 'static,
 {
@@ -581,24 +585,42 @@ where
 
     The `evt_props` are from the event the frame is opened for, if there is one. The `props` are the ones being pushed.
     */
-    fn open(&self, evt_props: impl emit::Props, props: impl emit::Props) -> (Context, bool) {
-        let cx = Context::current();
+    fn new_frame<E: emit::Props, P: emit::Props>(
+        &self,
+        evt_props: E,
+        props: P,
+        open_inner: impl FnOnce(&C) -> C::Frame,
+    ) -> OpenTelemetryFrame<C::Frame> {
+        let current_otel_ctxt = Context::current();
 
-        let active = Active::from_span_context(cx.span().span_context());
+        let active = Active::from_otel_span_ctxt(current_otel_ctxt.span().span_context());
         let incoming = Incoming::from_props(&evt_props, &props);
 
-        match join(active, incoming) {
-            Join::Current => (cx, false),
+        match active.join(incoming) {
+            Join::Current => {
+                OpenTelemetryFrame::new(current_otel_ctxt, false, open_inner(&self.inner))
+            }
             Join::Remote {
                 trace_id,
                 span_parent,
                 span_id,
                 is_sampled,
-            } => (
-                with_remote_span(&cx, trace_id, span_parent, span_id, is_sampled),
+            } => OpenTelemetryFrame::new(
+                with_remote_span(
+                    &current_otel_ctxt,
+                    trace_id,
+                    span_parent,
+                    span_id,
+                    is_sampled,
+                ),
                 false,
+                open_inner(&self.inner),
             ),
-            Join::Start => (with_started_span(&self.tracer, &cx, evt_props, props), true),
+            Join::Start => OpenTelemetryFrame::new(
+                with_started_span(&self.tracer, &current_otel_ctxt, evt_props, props),
+                true,
+                open_inner(&self.inner),
+            ),
         }
     }
 }
@@ -608,18 +630,88 @@ The trace context of the current OpenTelemetry [`Context`], if it has a valid on
 */
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Active {
+    ctxt: Option<ActiveCtxt>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveCtxt {
     trace_id: emit::TraceId,
     span_id: emit::SpanId,
     is_sampled: bool,
 }
 
-impl Active {
-    fn from_span_context(span_context: &SpanContext) -> Option<Self> {
-        Some(Active {
-            trace_id: emit::TraceId::from_bytes(span_context.trace_id().to_bytes())?,
-            span_id: emit::SpanId::from_bytes(span_context.span_id().to_bytes())?,
-            is_sampled: span_context.is_sampled(),
+impl ActiveCtxt {
+    fn from_otel_span_ctxt(span_ctxt: &SpanContext) -> Option<Self> {
+        Some(ActiveCtxt {
+            trace_id: emit::TraceId::from_bytes(span_ctxt.trace_id().to_bytes())?,
+            span_id: emit::SpanId::from_bytes(span_ctxt.span_id().to_bytes())?,
+            is_sampled: span_ctxt.is_sampled(),
         })
+    }
+}
+
+impl Active {
+    fn from_otel_span_ctxt(span_ctxt: &SpanContext) -> Self {
+        Active {
+            ctxt: ActiveCtxt::from_otel_span_ctxt(span_ctxt),
+        }
+    }
+
+    /**
+    Join incoming context into the active context.
+
+    The OpenTelemetry SDK owns trace context, so any incoming state that conflicts with what's already active is ignored:
+
+    - Outside of any trace, the incoming trace and span ids are adopted if there are any. `emit` never starts traces through the SDK itself.
+    - Inside an unsampled trace, or when the incoming context was discarded, nothing changes.
+    - Inside a sampled trace, a frame for a span starts one. The SDK generates its span id.
+    - Inside a sampled trace, any other frame with a new span id makes it current within the active trace.
+    */
+    fn join(self, incoming: Incoming) -> Join {
+        let Some(active) = self.ctxt else {
+            // We're not in a trace; adopt the incoming one if it's complete
+
+            return match (incoming.trace_id, incoming.span_id) {
+                (Some(trace_id), Some(span_id)) => Join::Remote {
+                    trace_id,
+                    span_parent: incoming.span_parent,
+                    span_id,
+                    is_sampled: !incoming.discard,
+                },
+                _ => Join::Current,
+            };
+        };
+
+        if incoming.span_id == Some(active.span_id) {
+            // We're in the same span
+
+            return Join::Current;
+        }
+
+        if !active.is_sampled || incoming.discard {
+            // Either our context or the incoming is unsampled; pretend we never saw it
+
+            return Join::Current;
+        }
+
+        if incoming.is_span {
+            // This is a new span for our trace
+
+            return Join::Start;
+        }
+
+        if let Some(span_id) = incoming.span_id {
+            // This is a span context for our trace that we're not responsible for producing a span for
+
+            return Join::Remote {
+                trace_id: active.trace_id,
+                span_parent: Some(active.span_id),
+                span_id,
+                is_sampled: true,
+            };
+        }
+
+        Join::Current
     }
 }
 
@@ -631,10 +723,8 @@ struct Incoming {
     trace_id: Option<emit::TraceId>,
     span_parent: Option<emit::SpanId>,
     span_id: Option<emit::SpanId>,
-    // Whether the frame is being opened for a span
     is_span: bool,
-    // Whether the event the frame is being opened for was discarded
-    is_discard: bool,
+    discard: bool,
 }
 
 impl Incoming {
@@ -647,7 +737,7 @@ impl Incoming {
             span_parent: props.pull(KEY_SPAN_PARENT),
             span_id: props.pull(KEY_SPAN_ID),
             is_span: evt_props.pull::<emit::Kind, _>(KEY_EVT_KIND) == Some(emit::Kind::Span),
-            is_discard: evt_props.pull(KEY_CTXT_DISCARD).unwrap_or(false),
+            discard: evt_props.pull(KEY_CTXT_DISCARD).unwrap_or(false),
         }
     }
 }
@@ -679,63 +769,6 @@ enum Join {
 }
 
 /**
-Join incoming context into the active context.
-
-The OpenTelemetry SDK owns trace context, so any incoming state that conflicts with what's already active is ignored:
-
-- Outside of any trace, the incoming trace and span ids are adopted if there are any. `emit` never starts traces through the SDK itself.
-- Inside an unsampled trace, or when the incoming context was discarded, nothing changes.
-- Inside a sampled trace, a frame for a span starts one. The SDK generates its span id.
-- Inside a sampled trace, any other frame with a new span id makes it current within the active trace.
-*/
-fn join(active: Option<Active>, incoming: Incoming) -> Join {
-    let Some(active) = active else {
-        // We're not in a trace; adopt the incoming one if it's complete
-
-        return match (incoming.trace_id, incoming.span_id) {
-            (Some(trace_id), Some(span_id)) => Join::Remote {
-                trace_id,
-                span_parent: incoming.span_parent,
-                span_id,
-                is_sampled: !incoming.is_discard,
-            },
-            _ => Join::Current,
-        };
-    };
-
-    if incoming.span_id == Some(active.span_id) {
-        // We're in the same span
-
-        return Join::Current;
-    }
-
-    if !active.is_sampled || incoming.is_discard {
-        // Either our context or the incoming is unsampled; pretend we never saw it
-
-        return Join::Current;
-    }
-
-    if incoming.is_span {
-        // This is a new span for our trace
-
-        return Join::Start;
-    }
-
-    if let Some(span_id) = incoming.span_id {
-        // This is a span context for our trace that we're not responsible for producing a span for
-
-        return Join::Remote {
-            trace_id: active.trace_id,
-            span_parent: Some(active.span_id),
-            span_id,
-            is_sampled: true,
-        };
-    }
-
-    Join::Current
-}
-
-/**
 State for a span context made current by [`OpenTelemetryCtxt`] that the OpenTelemetry SDK doesn't track itself.
 
 This state is stored as a value in the same [`Context`] as its span, so it's available anywhere that context is, including other threads.
@@ -756,9 +789,10 @@ impl SpanState {
     /**
     Get the state for the current span in `cx`, if it was made current by [`OpenTelemetryCtxt`].
     */
-    fn current(cx: &Context) -> Option<&SpanState> {
-        cx.get::<SpanState>()
-            .filter(|state| state.span_id == cx.span().span_context().span_id())
+    fn current(otel_ctxt: &Context) -> Option<&SpanState> {
+        otel_ctxt
+            .get::<SpanState>()
+            .filter(|state| state.span_id == otel_ctxt.span().span_context().span_id())
     }
 
     /**
@@ -772,32 +806,16 @@ impl SpanState {
 }
 
 /**
-Get `emit`'s view of the trace context in `cx`.
-*/
-fn span_ctxt(cx: &Context) -> emit::span::SpanCtxt {
-    let span = cx.span();
-    let span_context = span.span_context();
-
-    emit::span::SpanCtxt::new(
-        emit::TraceId::from_bytes(span_context.trace_id().to_bytes()),
-        // The OpenTelemetry SDK doesn't expose span parents, so they're only
-        // available for span contexts we made current ourselves
-        SpanState::current(cx).and_then(|state| state.span_parent),
-        emit::SpanId::from_bytes(span_context.span_id().to_bytes()),
-    )
-}
-
-/**
-Get a context based on `cx` with a span context that isn't for a span started through the OpenTelemetry SDK.
+Get a context based on `otel_ctxt` with a span context that isn't for a span started through the OpenTelemetry SDK.
 */
 fn with_remote_span(
-    cx: &Context,
+    otel_ctxt: &Context,
     trace_id: emit::TraceId,
     span_parent: Option<emit::SpanId>,
     span_id: emit::SpanId,
     is_sampled: bool,
 ) -> Context {
-    let active = cx.span();
+    let active = otel_ctxt.span();
     let active = active.span_context();
 
     let span_id = otel_span_id(span_id);
@@ -825,30 +843,31 @@ fn with_remote_span(
         )
     };
 
-    cx.with_value(SpanState {
-        span_id,
-        span_parent,
-        has_name: false,
-        is_open: AtomicBool::new(false),
-    })
-    .with_remote_span_context(span_context)
+    otel_ctxt
+        .with_value(SpanState {
+            span_id,
+            span_parent,
+            has_name: false,
+            is_open: AtomicBool::new(false),
+        })
+        .with_remote_span_context(span_context)
 }
 
 /**
-Get a context based on `cx` with a new span started through the OpenTelemetry SDK.
+Get a context based on `otel_ctxt` with a new span started through the OpenTelemetry SDK.
 
 The `evt_props` are from the event describing the span. The `props` are the ones that will be pushed to the ambient context.
 */
 fn with_started_span<T: Tracer>(
     tracer: &T,
-    cx: &Context,
+    otel_ctxt: &Context,
     evt_props: impl emit::Props,
     props: impl emit::Props,
 ) -> Context
 where
     T::Span: Send + Sync + 'static,
 {
-    let parent = cx.span();
+    let parent = otel_ctxt.span();
     let parent = parent.span_context();
 
     // Map `emit`'s well-known span properties into the OTel context
@@ -878,10 +897,7 @@ where
         .span_builder(span_name.unwrap_or(Cow::Borrowed("emit_span")))
         .with_kind(span_kind);
 
-    // Links are only taken from the pushed props here, instead of the event's
-    // Links in the pushed props are excluded from the ambient context, so this is our only chance to see them
-    // Any other links on the event will also be on the one that completes the span, so are added then
-    if let Some(span_links) = props.get(KEY_SPAN_LINKS) {
+    if let Some(span_links) = evt_props.get(KEY_SPAN_LINKS) {
         builder = builder.with_links(otel_span_links(
             span_links,
             parent.trace_flags(),
@@ -890,15 +906,16 @@ where
         ));
     }
 
-    let span = builder.start_with_context(tracer, cx);
+    let span = builder.start_with_context(tracer, otel_ctxt);
 
-    cx.with_value(SpanState {
-        span_id: span.span_context().span_id(),
-        span_parent: emit::SpanId::from_bytes(parent.span_id().to_bytes()),
-        has_name,
-        is_open: AtomicBool::new(true),
-    })
-    .with_span(span)
+    otel_ctxt
+        .with_value(SpanState {
+            span_id: span.span_context().span_id(),
+            span_parent: emit::SpanId::from_bytes(parent.span_id().to_bytes()),
+            has_name,
+            is_open: AtomicBool::new(true),
+        })
+        .with_span(span)
 }
 
 /**
@@ -924,43 +941,47 @@ thread_local! {
     static ATTACHED: RefCell<Vec<Option<ContextGuard>>> = RefCell::new(Vec::new());
 }
 
-/**
-Make `cx` current, returning a position to pass to [`detach`] on the same thread.
-*/
-fn attach(cx: Context) -> usize {
-    let guard = cx.attach();
+struct Attached(usize);
 
-    ATTACHED.with(|attached| {
-        let mut attached = attached.borrow_mut();
+impl Attached {
+    /**
+    Make `cx` current, returning a position to pass to [`detach_otel_ctxt`] on the same thread.
+    */
+    fn attach(otel_ctxt: Context) -> Self {
+        let guard = otel_ctxt.attach();
 
-        attached.push(Some(guard));
-        attached.len() - 1
-    })
-}
+        ATTACHED.with(|attached| {
+            let mut attached = attached.borrow_mut();
 
-/**
-Stop the context attached at `pos` from being current.
-*/
-fn detach(pos: usize) {
-    let guard = ATTACHED.with(|attached| {
-        let mut attached = attached.borrow_mut();
+            attached.push(Some(guard));
+            Attached(attached.len() - 1)
+        })
+    }
 
-        let guard = attached.get_mut(pos).and_then(|guard| guard.take());
+    /**
+    Stop the context attached at `pos` from being current.
+    */
+    fn detach(self) {
+        let guard = ATTACHED.with(|attached| {
+            let mut attached = attached.borrow_mut();
 
-        // Frames are usually exited in the reverse order they're entered
-        // in, but they don't have to be. The OpenTelemetry SDK handles
-        // its guards being dropped out-of-order, so we just need to
-        // make sure the right one is dropped
-        while let Some(None) = attached.last() {
-            attached.pop();
-        }
+            let guard = attached.get_mut(self.0).and_then(|guard| guard.take());
 
-        guard
-    });
+            // Frames are usually exited in the reverse order they're entered
+            // in, but they don't have to be. The OpenTelemetry SDK handles
+            // its guards being dropped out-of-order, so we just need to
+            // make sure the right one is dropped
+            while let Some(None) = attached.last() {
+                attached.pop();
+            }
 
-    // Drop the guard outside of the borrow
-    // It may hold the last reference to a span, which will run arbitrary code when it ends
-    drop(guard);
+            guard
+        });
+
+        // Drop the guard outside of the borrow
+        // It may hold the last reference to a span, which will run arbitrary code when it ends
+        drop(guard);
+    }
 }
 
 /**
@@ -2372,7 +2393,7 @@ mod tests {
                 span_parent: None,
                 span_id: None,
                 is_span: false,
-                is_discard: false,
+                discard: false,
             },
             Incoming::from_props(emit::Empty, emit::props! { a: 1 }),
         );
@@ -2384,7 +2405,7 @@ mod tests {
                 span_parent: Some(span_id(1)),
                 span_id: Some(span_id(2)),
                 is_span: false,
-                is_discard: false,
+                discard: false,
             },
             Incoming::from_props(emit::Empty, ctxt),
         );
@@ -2396,7 +2417,7 @@ mod tests {
                 span_parent: Some(span_id(1)),
                 span_id: Some(span_id(2)),
                 is_span: false,
-                is_discard: false,
+                discard: false,
             },
             Incoming::from_props(emit::evt!("event").props(), ctxt),
         );
@@ -2408,7 +2429,7 @@ mod tests {
                 span_parent: Some(span_id(1)),
                 span_id: Some(span_id(2)),
                 is_span: true,
-                is_discard: false,
+                discard: false,
             },
             Incoming::from_props(&span, ctxt),
         );
@@ -2420,7 +2441,7 @@ mod tests {
                 span_parent: Some(span_id(1)),
                 span_id: Some(span_id(2)),
                 is_span: true,
-                is_discard: true,
+                discard: true,
             },
             Incoming::from_props(&discarded_span, ctxt),
         );
@@ -2432,7 +2453,7 @@ mod tests {
                 span_parent: None,
                 span_id: None,
                 is_span: true,
-                is_discard: false,
+                discard: false,
             },
             Incoming::from_props((&span).and_props(ctxt), emit::Empty),
         );
@@ -2440,74 +2461,85 @@ mod tests {
 
     #[test]
     fn join_cases() {
-        const EMPTY: Incoming = Incoming {
+        const INCOMING_EMPTY: Incoming = Incoming {
             trace_id: None,
             span_parent: None,
             span_id: None,
             is_span: false,
-            is_discard: false,
+            discard: false,
         };
 
-        let sampled = Some(Active {
-            trace_id: trace_id(1),
-            span_id: span_id(1),
-            is_sampled: true,
-        });
+        const ACTIVE_EMPTY: Active = Active { ctxt: None };
 
-        let unsampled = Some(Active {
-            trace_id: trace_id(1),
-            span_id: span_id(1),
-            is_sampled: false,
-        });
+        let sampled = Active {
+            ctxt: Some(ActiveCtxt {
+                trace_id: trace_id(1),
+                span_id: span_id(1),
+                is_sampled: true,
+            }),
+        };
+
+        let unsampled = Active {
+            ctxt: Some(ActiveCtxt {
+                trace_id: trace_id(1),
+                span_id: span_id(1),
+                is_sampled: false,
+            }),
+        };
 
         for (case, active, incoming, expected) in [
-            ("no trace, nothing incoming", None, EMPTY, Join::Current),
+            (
+                "no trace, nothing incoming",
+                ACTIVE_EMPTY,
+                INCOMING_EMPTY,
+                Join::Current,
+            ),
             (
                 "no trace, incoming span",
-                None,
+                ACTIVE_EMPTY,
                 Incoming {
                     is_span: true,
-                    ..EMPTY
+                    ..INCOMING_EMPTY
                 },
                 Join::Current,
             ),
             (
                 "no trace, incoming span with a parent",
-                None,
+                ACTIVE_EMPTY,
                 Incoming {
                     trace_id: Some(trace_id(2)),
                     span_parent: Some(span_id(2)),
                     is_span: true,
-                    ..EMPTY
+                    ..INCOMING_EMPTY
                 },
                 Join::Current,
             ),
             (
                 "no trace, incoming trace id without a span id",
-                None,
+                ACTIVE_EMPTY,
                 Incoming {
                     trace_id: Some(trace_id(2)),
-                    ..EMPTY
+                    ..INCOMING_EMPTY
                 },
                 Join::Current,
             ),
             (
                 "no trace, incoming span id without a trace id",
-                None,
+                ACTIVE_EMPTY,
                 Incoming {
                     span_id: Some(span_id(2)),
-                    ..EMPTY
+                    ..INCOMING_EMPTY
                 },
                 Join::Current,
             ),
             (
                 "no trace, incoming context",
-                None,
+                ACTIVE_EMPTY,
                 Incoming {
                     trace_id: Some(trace_id(2)),
                     span_parent: Some(span_id(2)),
                     span_id: Some(span_id(3)),
-                    ..EMPTY
+                    ..INCOMING_EMPTY
                 },
                 Join::Remote {
                     trace_id: trace_id(2),
@@ -2518,12 +2550,12 @@ mod tests {
             ),
             (
                 "no trace, incoming context for a span",
-                None,
+                ACTIVE_EMPTY,
                 Incoming {
                     trace_id: Some(trace_id(2)),
                     span_id: Some(span_id(3)),
                     is_span: true,
-                    ..EMPTY
+                    ..INCOMING_EMPTY
                 },
                 Join::Remote {
                     trace_id: trace_id(2),
@@ -2534,13 +2566,13 @@ mod tests {
             ),
             (
                 "no trace, incoming context for a discarded span",
-                None,
+                ACTIVE_EMPTY,
                 Incoming {
                     trace_id: Some(trace_id(2)),
                     span_id: Some(span_id(3)),
                     is_span: true,
-                    is_discard: true,
-                    ..EMPTY
+                    discard: true,
+                    ..INCOMING_EMPTY
                 },
                 Join::Remote {
                     trace_id: trace_id(2),
@@ -2549,7 +2581,12 @@ mod tests {
                     is_sampled: false,
                 },
             ),
-            ("sampled, nothing incoming", sampled, EMPTY, Join::Current),
+            (
+                "sampled, nothing incoming",
+                sampled,
+                INCOMING_EMPTY,
+                Join::Current,
+            ),
             (
                 "sampled, incoming span",
                 sampled,
@@ -2557,7 +2594,7 @@ mod tests {
                     trace_id: Some(trace_id(1)),
                     span_parent: Some(span_id(1)),
                     is_span: true,
-                    ..EMPTY
+                    ..INCOMING_EMPTY
                 },
                 Join::Start,
             ),
@@ -2566,7 +2603,7 @@ mod tests {
                 sampled,
                 Incoming {
                     is_span: true,
-                    ..EMPTY
+                    ..INCOMING_EMPTY
                 },
                 Join::Start,
             ),
@@ -2578,7 +2615,7 @@ mod tests {
                     span_parent: Some(span_id(1)),
                     span_id: Some(span_id(2)),
                     is_span: true,
-                    ..EMPTY
+                    ..INCOMING_EMPTY
                 },
                 Join::Start,
             ),
@@ -2589,7 +2626,7 @@ mod tests {
                     trace_id: Some(trace_id(2)),
                     span_parent: Some(span_id(2)),
                     is_span: true,
-                    ..EMPTY
+                    ..INCOMING_EMPTY
                 },
                 Join::Start,
             ),
@@ -2600,8 +2637,8 @@ mod tests {
                     trace_id: Some(trace_id(1)),
                     span_parent: Some(span_id(1)),
                     is_span: true,
-                    is_discard: true,
-                    ..EMPTY
+                    discard: true,
+                    ..INCOMING_EMPTY
                 },
                 Join::Current,
             ),
@@ -2612,7 +2649,7 @@ mod tests {
                     trace_id: Some(trace_id(1)),
                     span_id: Some(span_id(1)),
                     is_span: true,
-                    ..EMPTY
+                    ..INCOMING_EMPTY
                 },
                 Join::Current,
             ),
@@ -2622,7 +2659,7 @@ mod tests {
                 Incoming {
                     trace_id: Some(trace_id(1)),
                     span_id: Some(span_id(1)),
-                    ..EMPTY
+                    ..INCOMING_EMPTY
                 },
                 Join::Current,
             ),
@@ -2631,7 +2668,7 @@ mod tests {
                 sampled,
                 Incoming {
                     trace_id: Some(trace_id(2)),
-                    ..EMPTY
+                    ..INCOMING_EMPTY
                 },
                 Join::Current,
             ),
@@ -2642,7 +2679,7 @@ mod tests {
                     trace_id: Some(trace_id(1)),
                     span_parent: Some(span_id(1)),
                     span_id: Some(span_id(2)),
-                    ..EMPTY
+                    ..INCOMING_EMPTY
                 },
                 Join::Remote {
                     trace_id: trace_id(1),
@@ -2658,7 +2695,7 @@ mod tests {
                     trace_id: Some(trace_id(2)),
                     span_parent: Some(span_id(3)),
                     span_id: Some(span_id(2)),
-                    ..EMPTY
+                    ..INCOMING_EMPTY
                 },
                 Join::Remote {
                     trace_id: trace_id(1),
@@ -2673,15 +2710,15 @@ mod tests {
                 Incoming {
                     trace_id: Some(trace_id(1)),
                     span_id: Some(span_id(2)),
-                    is_discard: true,
-                    ..EMPTY
+                    discard: true,
+                    ..INCOMING_EMPTY
                 },
                 Join::Current,
             ),
             (
                 "unsampled, nothing incoming",
                 unsampled,
-                EMPTY,
+                INCOMING_EMPTY,
                 Join::Current,
             ),
             (
@@ -2691,7 +2728,7 @@ mod tests {
                     trace_id: Some(trace_id(1)),
                     span_parent: Some(span_id(1)),
                     is_span: true,
-                    ..EMPTY
+                    ..INCOMING_EMPTY
                 },
                 Join::Current,
             ),
@@ -2702,12 +2739,12 @@ mod tests {
                     trace_id: Some(trace_id(1)),
                     span_parent: Some(span_id(1)),
                     span_id: Some(span_id(2)),
-                    ..EMPTY
+                    ..INCOMING_EMPTY
                 },
                 Join::Current,
             ),
         ] {
-            assert_eq!(expected, join(active, incoming), "{case}");
+            assert_eq!(expected, active.join(incoming), "{case}");
         }
     }
 
@@ -2715,17 +2752,21 @@ mod tests {
     fn join_invariants() {
         // Check properties that should hold for any combination of inputs
         let actives = [
-            None,
-            Some(Active {
-                trace_id: trace_id(1),
-                span_id: span_id(1),
-                is_sampled: true,
-            }),
-            Some(Active {
-                trace_id: trace_id(1),
-                span_id: span_id(1),
-                is_sampled: false,
-            }),
+            Active { ctxt: None },
+            Active {
+                ctxt: Some(ActiveCtxt {
+                    trace_id: trace_id(1),
+                    span_id: span_id(1),
+                    is_sampled: true,
+                }),
+            },
+            Active {
+                ctxt: Some(ActiveCtxt {
+                    trace_id: trace_id(1),
+                    span_id: span_id(1),
+                    is_sampled: false,
+                }),
+            },
         ];
 
         let trace_ids = [None, Some(trace_id(1)), Some(trace_id(2))];
@@ -2742,25 +2783,25 @@ mod tests {
                                     span_parent,
                                     span_id: incoming_span_id,
                                     is_span,
-                                    is_discard,
+                                    discard: is_discard,
                                 };
 
                                 let case = format!("{active:?} {incoming:?}");
 
-                                match (active, join(active, incoming)) {
+                                match (active, active.join(incoming)) {
                                     (_, Join::Current) => (),
                                     // Spans are only started in sampled traces
-                                    (Some(active), Join::Start) => {
+                                    (Active { ctxt: Some(active) }, Join::Start) => {
                                         assert!(active.is_sampled, "{case}");
                                         assert!(is_span, "{case}");
                                         assert!(!is_discard, "{case}");
                                     }
-                                    (None, Join::Start) => {
+                                    (Active { ctxt: None }, Join::Start) => {
                                         panic!("{case}: started a trace")
                                     }
                                     // The active trace is never replaced or unsampled
                                     (
-                                        Some(active),
+                                        Active { ctxt: Some(active) },
                                         Join::Remote {
                                             trace_id,
                                             span_parent,
@@ -2778,7 +2819,7 @@ mod tests {
                                     }
                                     // New traces use exactly the incoming context
                                     (
-                                        None,
+                                        Active { ctxt: None },
                                         Join::Remote {
                                             trace_id,
                                             span_parent,
@@ -3140,6 +3181,7 @@ mod tests {
 
     #[test]
     fn otel_span_emit_span_links_evt_props() {
+        // TODO: This looks like a bug in `emit`, we should include `evt_props` in the start event
         static SLOT: AmbientSlot = AmbientSlot::new();
         let (_, spans, _, tracer_provider) = build(&SLOT);
 
