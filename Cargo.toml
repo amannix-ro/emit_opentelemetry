@@ -32,10 +32,6 @@ package = "emit"
 features = ["std"]
 default-features = false
 
-[dependencies.opentelemetry_sdk]
-version = "0.33"
-features = ["logs", "trace"]
-
 [dependencies.opentelemetry]
 version = "0.33"
 features = ["logs", "trace"]

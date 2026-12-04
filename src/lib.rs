@@ -617,7 +617,7 @@ where
                 open_inner(&self.inner),
             ),
             Join::Start => OpenTelemetryFrame::new(
-                with_started_span(&self.tracer, &current_otel_ctxt, evt_props, props),
+                with_started_span(&self.tracer, &current_otel_ctxt, evt_props),
                 true,
                 open_inner(&self.inner),
             ),
@@ -862,7 +862,6 @@ fn with_started_span<T: Tracer>(
     tracer: &T,
     otel_ctxt: &Context,
     evt_props: impl emit::Props,
-    props: impl emit::Props,
 ) -> Context
 where
     T::Span: Send + Sync + 'static,
@@ -893,18 +892,9 @@ where
         })
         .unwrap_or(SpanKind::Internal);
 
-    let mut builder = tracer
+    let builder = tracer
         .span_builder(span_name.unwrap_or(Cow::Borrowed("emit_span")))
         .with_kind(span_kind);
-
-    if let Some(span_links) = evt_props.get(KEY_SPAN_LINKS) {
-        builder = builder.with_links(otel_span_links(
-            span_links,
-            parent.trace_flags(),
-            parent.is_remote(),
-            parent.trace_state(),
-        ));
-    }
 
     let span = builder.start_with_context(tracer, otel_ctxt);
 
@@ -925,12 +915,7 @@ fn exclude_span_props(props: impl emit::Props) -> impl emit::Props {
     props.filter(|key, _| {
         !matches!(
             key.get(),
-            KEY_TRACE_ID
-                | KEY_SPAN_ID
-                | KEY_SPAN_PARENT
-                | KEY_SPAN_NAME
-                | KEY_SPAN_KIND
-                | KEY_SPAN_LINKS
+            KEY_TRACE_ID | KEY_SPAN_ID | KEY_SPAN_PARENT | KEY_SPAN_NAME | KEY_SPAN_KIND
         )
     })
 }
@@ -1168,7 +1153,7 @@ impl<L> OpenTelemetryEmitter<L> {
 }
 
 impl<L: Logger> emit::Emitter for OpenTelemetryEmitter<L> {
-    fn emit<E: emit::event::ToEvent>(&self, evt: E) {
+    fn emit<E: ToEvent>(&self, evt: E) {
         let evt = evt.to_event();
 
         // If the event is for a span then attempt to end it
@@ -1248,7 +1233,7 @@ impl<L: Logger> emit::Emitter for OpenTelemetryEmitter<L> {
                 }
 
                 // Ignored
-                if k == KEY_SPAN_NAME || k == KEY_SPAN_KIND || k == KEY_SPAN_LINKS {
+                if k == KEY_SPAN_NAME || k == KEY_SPAN_KIND {
                     return ControlFlow::Continue(());
                 }
 
@@ -3152,13 +3137,7 @@ mod tests {
                 #[emit::as_serde]
                 span_links: ["4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7"],
             )]
-            fn emit_span() {
-                // Links aren't ambient
-                assert!(SLOT
-                    .get()
-                    .ctxt()
-                    .with_current(|props| props.get("span_links").is_none()));
-            }
+            fn emit_span() {}
 
             emit_span();
         });
@@ -3181,7 +3160,6 @@ mod tests {
 
     #[test]
     fn otel_span_emit_span_links_evt_props() {
-        // TODO: This looks like a bug in `emit`, we should include `evt_props` in the start event
         static SLOT: AmbientSlot = AmbientSlot::new();
         let (_, spans, _, tracer_provider) = build(&SLOT);
 
