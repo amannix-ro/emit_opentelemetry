@@ -75,7 +75,6 @@ The following well-known `emit` properties are interpreted during span creation:
 
 - `span_name`: Sets the name of the span. Otherwise a default name derived from the span's message template will be used.
 - `span_kind`: Sets the kind of the span. Otherwise the default kind of _internal_ will be used.
-- `span_links`: Populates a set of links on the span.
 
 Spans created through `emit` don't carry additional attributes on them until completion.
 
@@ -88,18 +87,6 @@ The following well-known `emit` properties are interpreted during span completio
 - `span_links`: Populates a set of links on the span.
 
 If the span doesn't have a meaningful name configured already, then the rendered message will be used.
-
-# Trace context
-
-The OpenTelemetry SDK's [`opentelemetry::Context`] is the source of truth for trace context.
-The trace and span ids `emit` reads from its ambient context are always the ones in the current OpenTelemetry context, even if a span has been started through the OpenTelemetry SDK directly.
-
-Each [`emit::Frame`] carries the OpenTelemetry context that was current when it was created, so trace context follows frames across threads and into futures the same way `emit`'s other ambient properties do.
-A frame only changes that context when it's created with trace or span ids that aren't already current:
-
-- Outside of any trace, the trace and span ids are used as the parent of any spans started within the frame.
-- Inside a sampled trace, the span id becomes current, but the trace can't be changed.
-- Inside an unsampled trace, nothing is changed.
 
 # Sampling
 
@@ -406,12 +393,6 @@ where
 
 /**
 An [`emit::Ctxt`] created during [`setup`] for integrating `emit` with the OpenTelemetry SDK.
-
-The OpenTelemetry [`Context`] is the source of truth for trace context. This type is responsible for keeping `emit`'s view of it consistent:
-
-- When a frame is opened, it snapshots the current OpenTelemetry context. If the frame is for a span (it was opened through [`emit::Ctxt::open_push_for`] or [`emit::Ctxt::open_root_for`] with a span event), an [`opentelemetry::trace::Span`] is started and added to that snapshot. See [`join`] for the rules.
-- While a frame is entered, its snapshot is the current OpenTelemetry context.
-- When reading the current context, the trace and span ids come from the current OpenTelemetry context, which may have been set through the OpenTelemetry SDK directly.
 
 Spans don't carry any attributes until they're completed by [`OpenTelemetryEmitter`].
 */
