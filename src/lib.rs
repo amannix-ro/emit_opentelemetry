@@ -547,10 +547,19 @@ where
 }
 
 impl<F> OpenTelemetryFrame<F> {
-    fn new(cx: Context, owns_span: bool, inner: F) -> Self {
+    fn otel_managed(otel_ctxt: Context, inner: F) -> Self {
         OpenTelemetryFrame {
-            otel_ctxt: cx,
-            owns_span,
+            otel_ctxt,
+            owns_span: false,
+            attached: None,
+            inner,
+        }
+    }
+
+    fn emit_managed(otel_ctxt: Context, inner: F) -> Self {
+        OpenTelemetryFrame {
+            otel_ctxt,
+            owns_span: true,
             attached: None,
             inner,
         }
@@ -570,7 +579,7 @@ where
         &self,
         evt_props: E,
         props: P,
-        open_inner: impl FnOnce(&C) -> C::Frame,
+        open: impl FnOnce(&C) -> C::Frame,
     ) -> OpenTelemetryFrame<C::Frame> {
         let current_otel_ctxt = Context::current();
 
@@ -578,29 +587,27 @@ where
         let incoming = Incoming::from_props(&evt_props, &props);
 
         match active.join(incoming) {
-            Join::Current => {
-                OpenTelemetryFrame::new(current_otel_ctxt, false, open_inner(&self.inner))
+            Join::UseCurrent => {
+                OpenTelemetryFrame::otel_managed(current_otel_ctxt, open(&self.inner))
             }
-            Join::Remote {
+            Join::OtelManaged {
                 trace_id,
                 span_parent,
                 span_id,
                 is_sampled,
-            } => OpenTelemetryFrame::new(
-                with_remote_span(
+            } => OpenTelemetryFrame::otel_managed(
+                otel_managed_otel_span_ctxt(
                     &current_otel_ctxt,
                     trace_id,
                     span_parent,
                     span_id,
                     is_sampled,
                 ),
-                false,
-                open_inner(&self.inner),
+                open(&self.inner),
             ),
-            Join::Start => OpenTelemetryFrame::new(
-                with_started_span(&self.tracer, &current_otel_ctxt, evt_props),
-                true,
-                open_inner(&self.inner),
+            Join::EmitManaged => OpenTelemetryFrame::emit_managed(
+                emit_managed_otel_span_ctxt(&self.tracer, &current_otel_ctxt, evt_props),
+                open(&self.inner),
             ),
         }
     }
@@ -650,41 +657,43 @@ impl Active {
     */
     fn join(self, incoming: Incoming) -> Join {
         let Some(active) = self.ctxt else {
-            // We're not in a trace; adopt the incoming one if it's complete
+            // We're not in a trace
 
             return match (incoming.trace_id, incoming.span_id) {
-                (Some(trace_id), Some(span_id)) => Join::Remote {
+                // The span isn't owned by `emit`, but it should track its context
+                (Some(trace_id), Some(span_id)) => Join::OtelManaged {
                     trace_id,
                     span_parent: incoming.span_parent,
                     span_id,
                     is_sampled: !incoming.discard,
                 },
-                _ => Join::Current,
+                // Either the trace or span id is missing; pretend we never saw it
+                _ => Join::UseCurrent,
             };
         };
 
         if incoming.span_id == Some(active.span_id) {
             // We're in the same span
 
-            return Join::Current;
+            return Join::UseCurrent;
         }
 
         if !active.is_sampled || incoming.discard {
             // Either our context or the incoming is unsampled; pretend we never saw it
 
-            return Join::Current;
+            return Join::UseCurrent;
         }
 
         if incoming.is_span {
             // This is a new span for our trace
 
-            return Join::Start;
+            return Join::EmitManaged;
         }
 
         if let Some(span_id) = incoming.span_id {
             // This is a span context for our trace that we're not responsible for producing a span for
 
-            return Join::Remote {
+            return Join::OtelManaged {
                 trace_id: active.trace_id,
                 span_parent: Some(active.span_id),
                 span_id,
@@ -692,7 +701,7 @@ impl Active {
             };
         }
 
-        Join::Current
+        Join::UseCurrent
     }
 }
 
@@ -731,13 +740,13 @@ enum Join {
     /**
     Use the current context as-is.
     */
-    Current,
+    UseCurrent,
     /**
     Make a span context current without starting a span for it.
 
     The context isn't for a span that will be produced through the OpenTelemetry SDK, but spans started within it will be its children.
     */
-    Remote {
+    OtelManaged {
         trace_id: emit::TraceId,
         span_parent: Option<emit::SpanId>,
         span_id: emit::SpanId,
@@ -746,7 +755,7 @@ enum Join {
     /**
     Start a new span through the OpenTelemetry SDK as a child of the current context.
     */
-    Start,
+    EmitManaged,
 }
 
 /**
@@ -789,7 +798,7 @@ impl SpanState {
 /**
 Get a context based on `otel_ctxt` with a span context that isn't for a span started through the OpenTelemetry SDK.
 */
-fn with_remote_span(
+fn otel_managed_otel_span_ctxt(
     otel_ctxt: &Context,
     trace_id: emit::TraceId,
     span_parent: Option<emit::SpanId>,
@@ -811,6 +820,8 @@ fn with_remote_span(
             active.trace_state().clone(),
         )
     } else {
+        // The active context is not valid, because either the trace or span id is empty
+        // Treat the span as remote
         SpanContext::new(
             otel_trace_id(trace_id),
             span_id,
@@ -839,7 +850,7 @@ Get a context based on `otel_ctxt` with a new span started through the OpenTelem
 
 The `evt_props` are from the event describing the span. The `props` are the ones that will be pushed to the ambient context.
 */
-fn with_started_span<T: Tracer>(
+fn emit_managed_otel_span_ctxt<T: Tracer>(
     tracer: &T,
     otel_ctxt: &Context,
     evt_props: impl emit::Props,
@@ -2458,7 +2469,7 @@ mod tests {
                 "no trace, nothing incoming",
                 ACTIVE_EMPTY,
                 INCOMING_EMPTY,
-                Join::Current,
+                Join::UseCurrent,
             ),
             (
                 "no trace, incoming span",
@@ -2467,7 +2478,7 @@ mod tests {
                     is_span: true,
                     ..INCOMING_EMPTY
                 },
-                Join::Current,
+                Join::UseCurrent,
             ),
             (
                 "no trace, incoming span with a parent",
@@ -2478,7 +2489,7 @@ mod tests {
                     is_span: true,
                     ..INCOMING_EMPTY
                 },
-                Join::Current,
+                Join::UseCurrent,
             ),
             (
                 "no trace, incoming trace id without a span id",
@@ -2487,7 +2498,7 @@ mod tests {
                     trace_id: Some(trace_id(2)),
                     ..INCOMING_EMPTY
                 },
-                Join::Current,
+                Join::UseCurrent,
             ),
             (
                 "no trace, incoming span id without a trace id",
@@ -2496,7 +2507,7 @@ mod tests {
                     span_id: Some(span_id(2)),
                     ..INCOMING_EMPTY
                 },
-                Join::Current,
+                Join::UseCurrent,
             ),
             (
                 "no trace, incoming context",
@@ -2507,7 +2518,7 @@ mod tests {
                     span_id: Some(span_id(3)),
                     ..INCOMING_EMPTY
                 },
-                Join::Remote {
+                Join::OtelManaged {
                     trace_id: trace_id(2),
                     span_parent: Some(span_id(2)),
                     span_id: span_id(3),
@@ -2523,7 +2534,7 @@ mod tests {
                     is_span: true,
                     ..INCOMING_EMPTY
                 },
-                Join::Remote {
+                Join::OtelManaged {
                     trace_id: trace_id(2),
                     span_parent: None,
                     span_id: span_id(3),
@@ -2540,7 +2551,7 @@ mod tests {
                     discard: true,
                     ..INCOMING_EMPTY
                 },
-                Join::Remote {
+                Join::OtelManaged {
                     trace_id: trace_id(2),
                     span_parent: None,
                     span_id: span_id(3),
@@ -2551,7 +2562,7 @@ mod tests {
                 "sampled, nothing incoming",
                 sampled,
                 INCOMING_EMPTY,
-                Join::Current,
+                Join::UseCurrent,
             ),
             (
                 "sampled, incoming span",
@@ -2562,7 +2573,7 @@ mod tests {
                     is_span: true,
                     ..INCOMING_EMPTY
                 },
-                Join::Start,
+                Join::EmitManaged,
             ),
             (
                 "sampled, incoming span without context",
@@ -2571,7 +2582,7 @@ mod tests {
                     is_span: true,
                     ..INCOMING_EMPTY
                 },
-                Join::Start,
+                Join::EmitManaged,
             ),
             (
                 "sampled, incoming span with its own id",
@@ -2583,7 +2594,7 @@ mod tests {
                     is_span: true,
                     ..INCOMING_EMPTY
                 },
-                Join::Start,
+                Join::EmitManaged,
             ),
             (
                 "sampled, incoming span for another trace",
@@ -2594,7 +2605,7 @@ mod tests {
                     is_span: true,
                     ..INCOMING_EMPTY
                 },
-                Join::Start,
+                Join::EmitManaged,
             ),
             (
                 "sampled, incoming discarded span",
@@ -2606,7 +2617,7 @@ mod tests {
                     discard: true,
                     ..INCOMING_EMPTY
                 },
-                Join::Current,
+                Join::UseCurrent,
             ),
             (
                 "sampled, incoming span for the active context",
@@ -2617,7 +2628,7 @@ mod tests {
                     is_span: true,
                     ..INCOMING_EMPTY
                 },
-                Join::Current,
+                Join::UseCurrent,
             ),
             (
                 "sampled, incoming active context",
@@ -2627,7 +2638,7 @@ mod tests {
                     span_id: Some(span_id(1)),
                     ..INCOMING_EMPTY
                 },
-                Join::Current,
+                Join::UseCurrent,
             ),
             (
                 "sampled, incoming trace id without a span id",
@@ -2636,7 +2647,7 @@ mod tests {
                     trace_id: Some(trace_id(2)),
                     ..INCOMING_EMPTY
                 },
-                Join::Current,
+                Join::UseCurrent,
             ),
             (
                 "sampled, incoming context",
@@ -2647,7 +2658,7 @@ mod tests {
                     span_id: Some(span_id(2)),
                     ..INCOMING_EMPTY
                 },
-                Join::Remote {
+                Join::OtelManaged {
                     trace_id: trace_id(1),
                     span_parent: Some(span_id(1)),
                     span_id: span_id(2),
@@ -2663,7 +2674,7 @@ mod tests {
                     span_id: Some(span_id(2)),
                     ..INCOMING_EMPTY
                 },
-                Join::Remote {
+                Join::OtelManaged {
                     trace_id: trace_id(1),
                     span_parent: Some(span_id(1)),
                     span_id: span_id(2),
@@ -2679,13 +2690,13 @@ mod tests {
                     discard: true,
                     ..INCOMING_EMPTY
                 },
-                Join::Current,
+                Join::UseCurrent,
             ),
             (
                 "unsampled, nothing incoming",
                 unsampled,
                 INCOMING_EMPTY,
-                Join::Current,
+                Join::UseCurrent,
             ),
             (
                 "unsampled, incoming span",
@@ -2696,7 +2707,7 @@ mod tests {
                     is_span: true,
                     ..INCOMING_EMPTY
                 },
-                Join::Current,
+                Join::UseCurrent,
             ),
             (
                 "unsampled, incoming context",
@@ -2707,7 +2718,7 @@ mod tests {
                     span_id: Some(span_id(2)),
                     ..INCOMING_EMPTY
                 },
-                Join::Current,
+                Join::UseCurrent,
             ),
         ] {
             assert_eq!(expected, active.join(incoming), "{case}");
@@ -2755,20 +2766,20 @@ mod tests {
                                 let case = format!("{active:?} {incoming:?}");
 
                                 match (active, active.join(incoming)) {
-                                    (_, Join::Current) => (),
+                                    (_, Join::UseCurrent) => (),
                                     // Spans are only started in sampled traces
-                                    (Active { ctxt: Some(active) }, Join::Start) => {
+                                    (Active { ctxt: Some(active) }, Join::EmitManaged) => {
                                         assert!(active.is_sampled, "{case}");
                                         assert!(is_span, "{case}");
                                         assert!(!is_discard, "{case}");
                                     }
-                                    (Active { ctxt: None }, Join::Start) => {
+                                    (Active { ctxt: None }, Join::EmitManaged) => {
                                         panic!("{case}: started a trace")
                                     }
                                     // The active trace is never replaced or unsampled
                                     (
                                         Active { ctxt: Some(active) },
-                                        Join::Remote {
+                                        Join::OtelManaged {
                                             trace_id,
                                             span_parent,
                                             span_id,
@@ -2786,7 +2797,7 @@ mod tests {
                                     // New traces use exactly the incoming context
                                     (
                                         Active { ctxt: None },
-                                        Join::Remote {
+                                        Join::OtelManaged {
                                             trace_id,
                                             span_parent,
                                             span_id,
